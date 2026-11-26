@@ -1,0 +1,17 @@
+{
+  "name": "questions-pour-un-zobustron",
+  "version": "1.0.0",
+  "description": "Quiz de culture générale entre amis : l'animateur lit les cartes, les candidats buzzent depuis leur téléphone.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "license": "UNLICENSED",
+  "private": true
+}
