@@ -6,6 +6,11 @@ Jeu de quiz entre amis : l'animateur lit les questions, les candidats buzzent de
 - Manche 2 : « 4 à la suite » (120 thèmes, dont 30 mystères).
 - Finale : face-à-face, échelle 4-3-2-1 avec prise de main.
 
+Deux façons de répondre, au choix de l'animateur dans la salle d'attente :
+
+- **À voix haute** : le candidat qui buzze répond à l'oral, l'animateur valide juste ou faux.
+- **Réponse écrite** : le candidat tape sa réponse sur son écran et le jeu la valide tout seul (`public/reponse.js` : majuscules, accents, articles, petites fautes de frappe, nom de famille seul, chiffres romains). L'animateur peut toujours corriger avec « Valider quand même ».
+
 ## Lancer en local
 
 ```bash
