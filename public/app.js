@@ -302,7 +302,7 @@ function home() {
   app.innerHTML = `
   <section class="home">
     <h1 class="logo"><span class="l1">Questions pour un</span><span class="l2">Zobustron</span></h1>
-    <p class="lede">Le quiz de culture générale à jouer entre amis. L'animateur lit les cartes, les candidats buzzent depuis leur téléphone et répondent à voix haute.</p>
+    <p class="lede">Le quiz de culture générale à jouer entre amis. L'animateur lit les cartes, les candidats buzzent depuis leur téléphone et répondent à voix haute, ou par écrit si l'animateur choisit le mode « réponse écrite ».</p>
     <div class="roles">
       <button class="role" id="go-host"><span class="eyebrow">Animateur</span><h3>Animer une partie</h3><p>Crée une salle, lis les cartes questions et valide les réponses.</p></button>
       <button class="role" id="go-player"><span class="eyebrow">Candidat</span><h3>Rejoindre une salle</h3><p>Entre le code, crée ton avatar et prends ton buzzer.</p></button>
@@ -321,26 +321,28 @@ function home() {
 }
 
 let timers = [];
-function stopAll() { timers.forEach(t => clearInterval(t)); timers = []; document.onkeydown = null; }
+function stopAll() { timers.forEach(t => clearInterval(t)); timers = []; document.onkeydown = null; const ab = document.getElementById("ansbar"); if (ab) ab.remove(); document.body.classList.remove("typing"); }
 
 /* ================= ANIMATEUR ================= */
 let H = null, NET = null;
 const LOCAL_KEYS = ["a", "p", "w", "m", "g", "h"];
-const lastBuzz = {}, lastPick = {};
+const lastBuzz = {}, lastPick = {}, lastAns = {};
 
 function newHost() {
   const code = Array.from({ length: 4 }, () => "ABCDEFGHJKLMNPRSTUVWXYZ"[Math.floor(Math.random() * 23)]).join("");
   return {
     code, phase: "lobby", players: [],
-    cfg: { target1: 9, serieTime: 45, serieGoal: 4, target3: 12, levelTime: 10, themes: THEMES.map(t => t.id) },
+    cfg: { target1: 9, serieTime: 45, serieGoal: 4, target3: 12, levelTime: 10, typed: false, typeTime: 20, themes: THEMES.map(t => t.id) },
     qn: 0, q: null, val: 1, autoVal: true, used: [],
     buzz: { open: false, who: null, locked: [] },
-    r2: null, r3: null, ann: null, champ: null, hideA: false
+    r2: null, r3: null, ann: null, champ: null, hideA: false,
+    res: null, typeEnd: 0
   };
 }
 async function hostStart(saved) {
   stopAll();
   H = saved || newHost();
+  if (!H.cfg.typeTime) H.cfg.typeTime = 20;
   app.innerHTML = `<p class="muted">Ouverture de la salle…</p>`;
   NET = await openNet(H.code);
   NET.onPeers(onHostPeers);
@@ -363,6 +365,12 @@ function pub() {
     b: { o: H.buzz.open ? 1 : 0, w: H.buzz.who, l: H.buzz.locked },
     a: H.ann, t1: H.cfg.target1, t3: H.cfg.target3, v: H.phase === "r1" ? H.val : 0
   };
+  if (H.cfg.typed) {
+    s.ty = 1; s.qk = qKey();
+    if (H.q && (H.phase === "r1" || (H.phase === "r2" && H.r2 && H.r2.step === "run"))) s.qt = H.q.q;
+    if (H.buzz.who && H.typeEnd) s.tl = Math.max(0, Math.ceil((H.typeEnd - Date.now()) / 1000));
+    if (H.res) s.ra = { id: H.res.id, w: H.res.w, t: H.res.t, ok: H.res.ok ? 1 : 0, a: H.res.ok || H.res.show ? H.res.a : null, late: H.res.late ? 1 : 0 };
+  }
   if (H.r2 && H.phase === "r2") {
     const R = H.r2; const cur = R.order[R.i];
     s.r2 = { who: cur, st: R.step, of: R.step === "choose" ? r2Left().map(id => [id, SE[id].m ? "Thème mystère" : SE[id].nom, SE[id].m ? 1 : 0]) : [],
@@ -400,6 +408,9 @@ function onHostPeers(list) {
     const pk = pr.pick && typeof pr.pick === "object" ? pr.pick : null;
     if (pk) { const lp = lastPick[pid]; lastPick[pid] = pk.n; if (lp !== undefined && pk.n !== lp) onPick(pid, String(pk.t || "")); }
     else if (lastPick[pid] === undefined) lastPick[pid] = null;
+    const an = pr.ans && typeof pr.ans === "object" ? pr.ans : null;
+    if (an) { const la = lastAns[pid]; lastAns[pid] = an.n; if (la !== undefined && an.n !== la) onTyped(pid, String(an.k || ""), String(an.t || ""), !!an.p); }
+    else if (lastAns[pid] === undefined) lastAns[pid] = null;
   }
   const online = new Set(list.map(p => p.presence && p.presence.pid).filter(Boolean));
   for (const pl of H.players) { const was = pl.on; pl.on = pl.local || online.has(pl.id); if (was !== pl.on) changed = true; }
@@ -414,6 +425,7 @@ function onBuzz(pid) {
   if (!H.buzz.open || H.buzz.who || H.buzz.locked.includes(pid)) return;
   if (!contenders().some(p => p.id === pid)) return;
   H.buzz.who = pid; H.buzz.open = false;
+  H.typeEnd = H.cfg.typed ? Date.now() + H.cfg.typeTime * 1000 : 0;
   if (H.phase === "r3") r3OnBuzz();
   sfx("buzz"); pub(); renderHost();
 }
@@ -422,6 +434,102 @@ function hostKeys(e) {
   const k = e.key.toLowerCase();
   const pl = H.players.find(p => p.local && p.key === k);
   if (pl) { e.preventDefault(); onBuzz(pl.id); }
+}
+
+/* ----- mode « réponse écrite » ----- */
+/* Le candidat tape sa réponse sur son appareil (ou l'animateur la tape pour un candidat au clavier) ;
+   le jeu la compare à la réponse attendue avec reponse.js. L'animateur garde la main : Juste / Faux restent
+   disponibles, et « Valider quand même » rattrape une bonne réponse refusée. */
+const checkAnswer = (window.ZobCheck && window.ZobCheck.checkAnswer) || ((a, b) => String(a).trim().toLowerCase() === String(b).trim().toLowerCase());
+function qKey() {
+  if (H.phase === "r1") return "1:" + H.qn;
+  if (H.phase === "r2" && H.r2) return "2:" + H.r2.i + ":" + H.qn;
+  if (H.phase === "r3" && H.r3) return "3:" + H.qn + ":" + H.r3.lvl;
+  return "";
+}
+function setRes(pid, text, ok, answer, extra = {}) {
+  H.res = { id: Date.now() + Math.random(), w: pid, t: text, ok, a: answer, ...extra };
+}
+function onTyped(pid, k, t, pass) {
+  if (!H || !H.cfg.typed || k !== qKey()) return;
+  t = String(t).replace(/\s+/g, " ").trim().slice(0, 80);
+  if (H.phase === "r1" && H.buzz.who === pid) {
+    const ok = checkAnswer(t, H.q.a);
+    setRes(pid, t, ok, H.q.a, ok ? {} : { undo: { k: "r1", pid, qn: H.qn, val: H.val } });
+    ok ? r1Ok() : r1Ko();
+  } else if (H.phase === "r2" && H.r2 && H.r2.step === "run" && H.r2.order[H.r2.i] === pid) {
+    if (pass || !t) { r2Answer("pass"); return; }
+    const R = H.r2, ok = checkAnswer(t, H.q.a);
+    setRes(pid, t, ok, H.q.a, { show: true, undo: ok ? null : { k: "r2", i: R.i, streak: R.streak } });
+    r2Answer(ok ? "ok" : "ko");
+  } else if (H.phase === "r3" && H.r3 && H.r3.step === "buzz" && H.buzz.who === pid) {
+    const R = H.r3, e = FACE_ALL.find(x => x.id === R.e), ok = checkAnswer(t, e.a);
+    setRes(pid, t, ok, e.a, ok ? {} : { undo: { k: "r3", pid, qn: H.qn, lvl: R.lvl } });
+    ok ? r3Ok() : r3Ko();
+  }
+}
+/* Temps de saisie écoulé après un buzz : la réponse compte comme fausse. */
+function typedTick() {
+  if (!H.cfg.typed || !H.buzz.who || !H.typeEnd) return false;
+  const left = Math.max(0, Math.ceil((H.typeEnd - Date.now()) / 1000));
+  if (left === 0) {
+    const pid = H.buzz.who; H.typeEnd = 0;
+    if (H.phase === "r1") { setRes(pid, "", false, H.q.a, { late: true }); r1Ko(); return true; }
+    if (H.phase === "r3" && H.r3 && H.r3.step === "buzz") { setRes(pid, "", false, "", { late: true }); r3Ko(); return true; }
+    return false;
+  }
+  if (left !== H.typeLeft) {
+    H.typeLeft = left; if (left <= 5) sfx("tick");
+    const c = $("#typechrono"); if (c) { c.textContent = left; c.classList.toggle("low", left <= 5); }
+    pub();
+  }
+  return false;
+}
+function undoValid() {
+  const u = H.res && !H.res.ok && H.res.undo; if (!u) return false;
+  if (u.k === "r1") return H.phase === "r1" && H.qn === u.qn;
+  if (u.k === "r2") return H.phase === "r2" && H.r2 && H.r2.i === u.i && (H.r2.step === "run" || H.r2.step === "done");
+  if (u.k === "r3") return H.phase === "r3" && H.r3 && H.qn === u.qn && !H.r3.win;
+  return false;
+}
+function forceRight() {
+  if (!undoValid()) return;
+  const u = H.res.undo, p = H.players.find(x => x.id === (u.pid || H.res.w)); H.res.ok = true; H.res.forced = true;
+  sfx("good");
+  if (u.k === "r1") {
+    p.r1 += u.val; toast(`+${u.val} pour ${p.name}`); resetBuzz(false); H.typeEnd = 0;
+    if (checkQual(p)) { pub(); renderHost(); return; }
+    nextR1(); return;
+  }
+  if (u.k === "r2") {
+    const R = H.r2; R.streak = u.streak + 1; R.best = Math.max(R.best, R.streak);
+    if (R.step === "done") p.r2 = R.best;
+    if (R.step === "run" && R.best >= H.cfg.serieGoal) { r2EndTurn(true); return; }
+    pub(); renderHost(); return;
+  }
+  if (u.k === "r3") {
+    const R = H.r3, v = LV[u.lvl]; p.r3 += v; R.lvl = u.lvl; R.win = p.id; R.step = "done"; resetBuzz(false); H.typeEnd = 0;
+    toast(`+${v} pour ${p.name}`); if (checkChamp()) return; pub(); renderHost();
+  }
+}
+/* Dernière réponse écrite, vue par l'animateur. */
+function resHTML() {
+  const r = H.res; if (!H.cfg.typed || !r) return "";
+  const p = H.players.find(x => x.id === r.w);
+  return `<div class="tres ${r.ok ? "ok" : "ko"}"><span class="tico" aria-hidden="true">${r.ok ? "✓" : "✗"}</span>
+    <div class="grow"><b>${esc(p ? p.name : "")} ${r.late ? "n'a rien écrit à temps" : `a écrit « ${esc(r.t)} »`}</b>
+    <span class="muted">${r.ok ? (r.forced ? "Validé par l'animateur" : "Accepté") : "Refusé"}${r.a ? ` · réponse attendue : ${esc(r.a)}` : ""}</span></div>
+    ${undoValid() ? `<button class="btn btn-ghost btn-sm" id="forceok">Valider quand même</button>` : ""}</div>`;
+}
+/* Champ de saisie sur l'écran de l'animateur, pour un candidat qui joue au clavier de cet ordinateur. */
+function hostTypeForm(pl, label) {
+  if (!H.cfg.typed || !pl || !pl.local) return "";
+  return `<form class="tform" id="hostansf"><input class="input" id="hostans" maxlength="80" autocomplete="off" spellcheck="false" placeholder="${esc(label || `Réponse de ${pl.name}`)}"><button class="btn btn-brass">Valider</button></form>`;
+}
+function bindTyped(pid) {
+  const f = $("#forceok"); if (f) f.onclick = forceRight;
+  const form = $("#hostansf");
+  if (form) form.onsubmit = e => { e.preventDefault(); const v = $("#hostans").value; if (!v.trim()) return; $("#hostans").value = ""; H.keepTyping = true; onTyped(pid, qKey(), v, false); };
 }
 
 /* ----- rendu animateur ----- */
@@ -436,6 +544,14 @@ function topbar() {
 }
 function renderHost() {
   if (!H) return;
+  /* Les champs en cours de saisie survivent au rafraîchissement de l'écran. */
+  const kept = ["hostans", "local-name"].map(id => { const el = document.getElementById(id); return el && { id, v: el.value, f: document.activeElement === el || (id === "hostans" && H.keepTyping) }; }).filter(Boolean);
+  renderHostView();
+  for (const k of kept) { const el = document.getElementById(k.id); if (el) { el.value = k.v; if (k.f) el.focus(); } }
+  if (H.keepTyping) { const el = $("#hostans"); if (el) el.focus(); }
+  H.keepTyping = false;
+}
+function renderHostView() {
   const ph = H.phase;
   if (ph === "lobby") return renderLobby();
   if (ph.endsWith("-intro")) return renderIntro();
@@ -461,6 +577,11 @@ function renderLobby() {
       ${ps.length < 2 ? `<div class="seat empty">En attente des candidats…</div>` : ""}
     </div>
     ${nextKey ? `<form class="row" id="addlocal"><input class="input" id="local-name" maxlength="16" placeholder="Nom d'un candidat sans téléphone" style="max-width:320px"><button class="btn btn-ghost">Ajouter au clavier (touche ${nextKey.toUpperCase()})</button></form>` : ""}
+    <div><p class="eyebrow">Réponses</p>
+      <div class="modepick">
+        <button class="mode ${H.cfg.typed ? "" : "on"}" data-mode="oral"><b>À voix haute</b><span>Le candidat qui buzze répond à l'oral, vous validez juste ou faux.</span></button>
+        <button class="mode ${H.cfg.typed ? "on" : ""}" data-mode="typed"><b>Réponse écrite</b><span>Le candidat tape sa réponse sur son téléphone et le jeu la valide tout seul (accents, majuscules et petites fautes tolérés).</span></button>
+      </div></div>
     <div><p class="eyebrow">Réglages</p>
       <div class="settings">
         ${stepper("Points pour se qualifier (manche 1)", "target1", 3, 15)}
@@ -468,6 +589,7 @@ function renderLobby() {
         ${stepper("Série parfaite (manche 2)", "serieGoal", 3, 8)}
         ${stepper("Points pour gagner la finale", "target3", 6, 20)}
         ${stepper("Secondes par niveau (finale)", "levelTime", 5, 20)}
+        ${H.cfg.typed ? stepper("Secondes pour écrire après un buzz", "typeTime", 8, 45, 1) : ""}
       </div></div>
     <div><p class="eyebrow">Thèmes en jeu · ${H.cfg.themes.length}/${THEMES.length}</p>
       <div class="themes">${THEMES.map(t => `<button class="tchip ${H.cfg.themes.includes(t.id) ? "on" : ""}" data-th="${t.id}">${esc(t.nom)}<small>${t.qs.length}</small></button>`).join("")}</div></div>
@@ -477,6 +599,7 @@ function renderLobby() {
   bindTop();
   $$("[data-rm]").forEach(b => b.onclick = () => { H.players = H.players.filter(p => p.id !== b.dataset.rm); pub(); renderHost(); });
   $$("[data-th]").forEach(b => b.onclick = () => { const id = b.dataset.th, T = H.cfg.themes; H.cfg.themes = T.includes(id) ? T.filter(x => x !== id) : [...T, id]; pub(); renderHost(); });
+  $$("[data-mode]").forEach(b => b.onclick = () => { H.cfg.typed = b.dataset.mode === "typed"; sfx("click"); pub(); renderHost(); });
   $$("[data-st]").forEach(b => b.onclick = () => { const [k, d] = b.dataset.st.split(","); const el = b.closest(".stepper"); const min = +el.dataset.min, max = +el.dataset.max; H.cfg[k] = Math.max(min, Math.min(max, H.cfg[k] + +d)); pub(); renderHost(); });
   const f = $("#addlocal"); if (f) f.onsubmit = e => { e.preventDefault(); const n = $("#local-name").value; H.players.push({ id: "k-" + rid(6), name: cleanName(n), av: randAv(), local: true, key: nextKey, on: true, r1: 0, r2: null, r3: 0, out: false, qual: false }); pub(); renderHost(); setTimeout(() => $("#local-name") && $("#local-name").focus(), 0); };
   $("#start").onclick = () => { sfx("gong"); H.phase = "r1-intro"; pub(); renderHost(); };
@@ -486,8 +609,8 @@ function stepper(label, k, min, max, step = 1) {
 }
 
 const ROUNDS = {
-  "r1-intro": { n: "Manche 1", t: "La course aux 9", p: () => `Questions sur tous les thèmes. Le premier qui buzze répond à voix haute. ${H.cfg.target1} points pour se qualifier.` },
-  "r2-intro": { n: "Manche 2", t: "Quatre à la suite", p: () => `Quatre thèmes au tableau, dont un thème mystère. Le premier qualifié choisit en premier, le suivant parmi ceux qui restent. Chacun a ${H.cfg.serieTime} secondes pour enchaîner ${H.cfg.serieGoal} bonnes réponses d'affilée : une erreur remet la série à zéro. La plus courte série quitte le plateau.` },
+  "r1-intro": { n: "Manche 1", t: "La course aux 9", p: () => `Questions sur tous les thèmes. Le premier qui buzze ${H.cfg.typed ? `a ${H.cfg.typeTime} secondes pour écrire sa réponse` : "répond à voix haute"}. ${H.cfg.target1} points pour se qualifier.` },
+  "r2-intro": { n: "Manche 2", t: "Quatre à la suite", p: () => `Quatre thèmes au tableau, dont un thème mystère. Le premier qualifié choisit en premier, le suivant parmi ceux qui restent. Chacun a ${H.cfg.serieTime} secondes pour enchaîner ${H.cfg.serieGoal} bonnes réponses d'affilée${H.cfg.typed ? ", tapées sur son écran" : ""} : une erreur remet la série à zéro. La plus courte série quitte le plateau.` },
   "r3-intro": { n: "Finale", t: "Face-à-face", p: () => `L'animateur annonce un thème, puis lit un long texte. À chaque question, un finaliste différent choisit de prendre ou de laisser la main. L'échelle descend de 4 à 1 point, ${H.cfg.levelTime} secondes par niveau, et chaque niveau appartient à tour de rôle à l'un puis à l'autre. Une erreur, et la main passe. Le premier à ${H.cfg.target3} points est sacré Zobustron.` }
 };
 function renderIntro() {
@@ -554,6 +677,9 @@ function bindSide() {
 }
 function buzzBar({ value }) {
   const w = H.buzz.who && H.players.find(p => p.id === H.buzz.who);
+  if (w && H.cfg.typed) return `<div class="buzzbar hot">${avw(w.av)}<div class="what"><b>${esc(w.name)} a buzzé !</b><span class="muted">${w.local ? "Tapez sa réponse ci-dessous." : "Il écrit sa réponse sur son écran."} Le jeu la valide tout seul.</span></div>
+    <div class="chrono sm ${H.typeLeft <= 5 ? "low" : ""}" id="typechrono">${Math.max(0, Math.ceil((H.typeEnd - Date.now()) / 1000))}</div>
+    <button class="btn btn-good btn-sm" id="ok">Juste +${value}</button><button class="btn btn-bad btn-sm" id="ko">Faux</button></div>${hostTypeForm(w)}`;
   if (w) return `<div class="buzzbar hot">${avw(w.av)}<div class="what"><b>${esc(w.name)} a buzzé !</b><span class="muted">Écoutez sa réponse puis validez.</span></div>
     <button class="btn btn-good" id="ok">Juste +${value}</button><button class="btn btn-bad" id="ko">Faux</button></div>`;
   const left = contenders().filter(p => !H.buzz.locked.includes(p.id)).length;
@@ -565,7 +691,7 @@ function bindBuzzBar(onOk, onKo) {
   if (ok) ok.onclick = onOk; if (ko) ko.onclick = onKo;
   if (t) t.onclick = () => { H.buzz.open = !H.buzz.open; pub(); renderHost(); };
 }
-function resetBuzz(open = true) { H.buzz = { open, who: null, locked: [] }; }
+function resetBuzz(open = true) { H.buzz = { open, who: null, locked: [] }; H.typeEnd = 0; }
 
 /* ----- Manche 1 ----- */
 /* 4 candidats ou plus : 3 qualifiés, les autres sortent. 2 ou 3 candidats : personne ne sort, la manche fixe l'ordre de passage. */
@@ -605,7 +731,7 @@ function renderR1() {
   const q = H.q;
   app.innerHTML = topbar() + `<div class="hostgrid"><div class="cardzone">
     ${cardHTML({ theme: TH[q.theme].nom, body: `<p class="qtext">${esc(q.q)}</p>`, answer: q.a, num: `Manche 1 · Question ${H.qn} · ${H.val} pt${H.val > 1 ? "s" : ""}` })}
-    <div class="controls">${buzzBar({ value: H.val })}
+    <div class="controls">${buzzBar({ value: H.val })}${resHTML()}
       <div class="row"><span class="muted">Valeur ${H.val === H.valAuto ? "(auto)" : "(modifiée)"}</span><div class="seg">${[1, 2, 3, 4, 5].map(v => `<button class="${H.val === v ? "on" : ""}" data-val="${v}">${v} pt${v > 1 ? "s" : ""}</button>`).join("")}</div>
         <span class="grow"></span><button class="btn btn-ghost" id="next">Question suivante</button></div>
       <div class="row"><button class="btn btn-ghost btn-sm" id="endround">Terminer la manche maintenant</button></div>
@@ -614,14 +740,19 @@ function renderR1() {
   $$("[data-val]").forEach(b => b.onclick = () => { H.val = +b.dataset.val; pub(); renderHost(); });
   $("#next").onclick = () => { sfx("click"); nextR1(); };
   $("#endround").onclick = () => forceEndR1();
-  bindBuzzBar(() => {
-    const p = H.players.find(x => x.id === H.buzz.who); p.r1 += H.val; sfx("good"); toast(`+${H.val} pour ${p.name}`);
-    if (checkQual(p)) { pub(); renderHost(); return; }
-    nextR1();
-  }, () => {
-    sfx("bad"); H.buzz.locked.push(H.buzz.who); H.buzz.who = null;
-    H.buzz.open = contenders().some(p => !H.buzz.locked.includes(p.id)); pub(); renderHost();
-  });
+  bindBuzzBar(r1Ok, r1Ko);
+  bindTyped(H.buzz.who);
+}
+function r1Ok() {
+  const p = H.players.find(x => x.id === H.buzz.who); if (!p) return;
+  p.r1 += H.val; sfx("good"); toast(`+${H.val} pour ${p.name}`); H.typeEnd = 0;
+  if (checkQual(p)) { pub(); renderHost(); return; }
+  nextR1();
+}
+function r1Ko() {
+  if (!H.buzz.who) return;
+  sfx("bad"); H.buzz.locked.push(H.buzz.who); H.buzz.who = null; H.typeEnd = 0;
+  H.buzz.open = contenders().some(p => !H.buzz.locked.includes(p.id)); pub(); renderHost();
 }
 function forceEndR1() {
   const ranked = alive().slice().sort((a, b) => (b.qual - a.qual) || (b.r1 - a.r1));
@@ -668,7 +799,7 @@ function r2Next() {
   if (!pool.length) { R.usedQ = R.usedQ.filter(id => !id.startsWith(R.theme + ":")); pool = SE[R.theme].qs; }
   H.q = pool[Math.floor(Math.random() * pool.length)]; R.usedQ.push(H.q.id); H.qn++;
 }
-function r2Go() { const R = H.r2; R.step = "run"; R.endAt = Date.now() + H.cfg.serieTime * 1000; H.qn = 0; r2Next(); sfx("gong"); pub(); renderHost(); }
+function r2Go() { const R = H.r2; R.step = "run"; H.res = null; R.endAt = Date.now() + H.cfg.serieTime * 1000; H.qn = 0; r2Next(); sfx("gong"); pub(); renderHost(); }
 function r2Answer(kind) {
   const R = H.r2; if (R.step !== "run") return;
   if (kind === "ok") { R.streak++; R.best = Math.max(R.best, R.streak); sfx("good"); }
@@ -696,6 +827,7 @@ function r2NextPlayer() {
   R.step = "choose"; R.theme = null; R.streak = 0; R.best = 0; R.left = H.cfg.serieTime; pub(); renderHost();
 }
 function hostTick() {
+  if (H && typedTick()) return;
   if (H && H.phase === "r3") return r3Tick();
   if (!H || H.phase !== "r2" || !H.r2 || H.r2.step !== "run") return;
   const left = Math.max(0, Math.ceil((H.r2.endAt - Date.now()) / 1000));
@@ -740,12 +872,13 @@ function renderR2() {
       <div class="r2run">${avw(p.av)}<div class="grow"><b>${esc(p.name)}</b><div class="streak big" aria-label="Série en cours">${Array.from({ length: H.cfg.serieGoal }, (_, i) => `<i class="${i < R.streak ? "on" : ""}">${i + 1}</i>`).join("")}</div></div>
         <div class="chrono ${R.left <= 10 ? "low" : ""}" id="chrono">${R.left}</div></div>
       ${cardHTML({ theme: thName, body: `<p class="qtext">${esc(H.q.q)}</p>`, answer: H.q.a, num: `4 à la suite · Question ${H.qn}` })}
-      <div class="controls"><div class="row"><button class="btn btn-good grow" id="r2ok">Juste</button><button class="btn btn-bad grow" id="r2ko">Faux</button><button class="btn btn-ghost" id="r2pass">Passer</button></div>
+      <div class="controls">${H.cfg.typed ? (p.local ? hostTypeForm(p) : `<p class="muted" style="margin:0">${esc(p.name)} lit les questions et tape ses réponses sur son écran. Le jeu valide tout seul ; les boutons restent là si besoin.</p>`) + resHTML() : ""}
+      <div class="row"><button class="btn btn-good grow ${H.cfg.typed ? "btn-sm" : ""}" id="r2ok">Juste</button><button class="btn btn-bad grow ${H.cfg.typed ? "btn-sm" : ""}" id="r2ko">Faux</button><button class="btn btn-ghost ${H.cfg.typed ? "btn-sm" : ""}" id="r2pass">Passer</button></div>
       <p class="muted" style="margin:0">Meilleure série : <b>${R.best}</b> · Passer ne casse pas la série mais coûte du temps.</p></div></div>`;
   } else {
     const last = R.i >= R.order.length - 1;
     main = `<div class="r2head">${avw(p.av, "big")}<div><p class="eyebrow">${esc(thName)}</p><h2>${R.best >= H.cfg.serieGoal ? "Quatre à la suite !" : `${esc(p.name)} : série de ${R.best}`}</h2>
-      <button class="btn btn-brass" id="r2next">${last ? "Voir qui est éliminé" : "Candidat suivant"}</button></div></div>${boardHTML(false)}${orderHTML()}`;
+      ${resHTML()}<button class="btn btn-brass" id="r2next">${last ? "Voir qui est éliminé" : "Candidat suivant"}</button></div></div>${boardHTML(false)}${orderHTML()}`;
   }
   app.innerHTML = topbar() + `<div class="hostgrid"><div>${main}</div>${sideHTML({ r2: true })}</div>`;
   bindTop(); bindCard(); bindSide();
@@ -753,6 +886,7 @@ function renderR2() {
   const g = $("#r2go"); if (g) g.onclick = r2Go;
   const ok = $("#r2ok"); if (ok) { ok.onclick = () => r2Answer("ok"); $("#r2ko").onclick = () => r2Answer("ko"); $("#r2pass").onclick = () => r2Answer("pass"); }
   const n = $("#r2next"); if (n) n.onclick = r2NextPlayer;
+  bindTyped(p.id);
 }
 
 /* ----- Finale : face-à-face ----- */
@@ -777,7 +911,7 @@ function nextR3() {
   R.used.push(e.id); R.e = e.id; H.qn++;
   store.set("zob-seen-f", [...seen, e.id].slice(-Math.floor(FACE_ALL.length * .8)));
   R.starter = R.F[R.turn % R.F.length]; R.turn++;
-  R.step = "decide"; R.taker = null; R.owners = []; R.lvl = 0; R.win = null; R.left = H.cfg.levelTime;
+  R.step = "decide"; R.taker = null; R.owners = []; R.lvl = 0; R.win = null; R.left = H.cfg.levelTime; H.res = null;
   resetBuzz(false); pub(); renderHost();
 }
 function r3Other(id) { return H.r3.F.find(x => x !== id) || id; }
@@ -850,8 +984,10 @@ function renderR3() {
       <div class="row"><button class="btn btn-ghost btn-sm" id="skipLvl">Niveau suivant</button><span class="grow"></span><button class="btn btn-ghost btn-sm" id="nextE">Abandonner la question</button></div>`;
   } else if (R.step === "buzz") {
     const w = P(H.buzz.who);
-    ctrl = `<div class="buzzbar hot">${avw(w.av)}<div class="what"><b>${esc(w.name)} a buzzé pour ${v} point${v > 1 ? "s" : ""} !</b><span class="muted">Chrono figé à ${Math.ceil(R.rem / 1000)} s. Arrêtez la lecture et écoutez.</span></div>
-      <button class="btn btn-good" id="ok">Juste +${v}</button><button class="btn btn-bad" id="ko">Faux</button></div>
+    ctrl = `<div class="buzzbar hot">${avw(w.av)}<div class="what"><b>${esc(w.name)} a buzzé pour ${v} point${v > 1 ? "s" : ""} !</b><span class="muted">Chrono figé à ${Math.ceil(R.rem / 1000)} s. ${H.cfg.typed ? (w.local ? "Arrêtez la lecture et tapez sa réponse." : "Arrêtez la lecture : il écrit sa réponse.") : "Arrêtez la lecture et écoutez."}</span></div>
+      ${H.cfg.typed ? `<div class="chrono sm" id="typechrono">${Math.max(0, Math.ceil((H.typeEnd - Date.now()) / 1000))}</div>` : ""}
+      <button class="btn btn-good ${H.cfg.typed ? "btn-sm" : ""}" id="ok">Juste +${v}</button><button class="btn btn-bad ${H.cfg.typed ? "btn-sm" : ""}" id="ko">Faux</button></div>
+      ${hostTypeForm(w)}
       <div class="row"><button class="btn btn-ghost btn-sm" id="resume">Annuler ce buzz et reprendre le chrono</button></div>`;
   } else {
     const w = R.win && P(R.win);
@@ -860,19 +996,23 @@ function renderR3() {
   }
   app.innerHTML = topbar() + `<div class="r3wrap">${ladderHTML(R, true)}<div class="cardzone">
     ${cardHTML({ theme: "Thème · " + e.th, body: `<p class="qlong">${esc(e.t)}</p>`, answer: e.a, num: `Face-à-face · Question ${H.qn} · premier à ${H.cfg.target3}` })}
-    <div class="controls">${ctrl}</div></div></div>`;
-  bindTop(); bindCard();
+    <div class="controls">${ctrl}${resHTML()}</div></div></div>`;
+  bindTop(); bindCard(); bindTyped(H.buzz.who);
   const on = (id, f) => { const b = $("#" + id); if (b) b.onclick = f; };
   on("take", () => r3Decide(true)); on("leave", () => r3Decide(false));
   on("skipLvl", () => r3Level());
   on("nextE", () => { sfx("click"); nextR3(); });
-  on("resume", () => { R.step = "run"; R.endAt = Date.now() + R.rem; H.buzz.who = null; H.buzz.open = true; pub(); renderHost(); });
-  on("ok", () => {
-    const p = P(H.buzz.who); p.r3 += v; R.win = p.id; R.step = "done"; sfx("good"); toast(`+${v} pour ${p.name}`); resetBuzz(false);
-    if (checkChamp()) return; pub(); renderHost();
-  });
-  on("ko", () => { sfx("bad"); H.buzz.who = null; r3Level(); });
+  on("resume", () => { R.step = "run"; R.endAt = Date.now() + R.rem; H.buzz.who = null; H.buzz.open = true; H.typeEnd = 0; pub(); renderHost(); });
+  on("ok", r3Ok);
+  on("ko", r3Ko);
 }
+function r3Ok() {
+  const R = H.r3, v = LV[Math.max(0, Math.min(3, R.lvl))];
+  const p = H.players.find(x => x.id === H.buzz.who); if (!p) return;
+  p.r3 += v; R.win = p.id; R.step = "done"; sfx("good"); toast(`+${v} pour ${p.name}`); resetBuzz(false);
+  if (checkChamp()) return; pub(); renderHost();
+}
+function r3Ko() { sfx("bad"); H.buzz.who = null; H.typeEnd = 0; r3Level(); }
 function renderEnd() {
   const w = H.players.find(p => p.id === H.champ);
   const fin = H.players.filter(p => !p.out).sort((a, b) => b.r3 - a.r3);
@@ -1116,6 +1256,12 @@ function onPlayerPeers(list) {
     if (P.s.b.w && P.s.b.w !== prev.b.w) { P.flash = Date.now(); P.flashMine = P.s.b.w === P.pid; setTimeout(() => P && renderPlayer(), 950); if (P.s.b.w === P.pid) { sfx("buzz"); try { navigator.vibrate && navigator.vibrate([60, 40, 120]); } catch {} } else sfx("click"); }
   }
   if (P.s && P.s.ph === "end" && prev && prev.ph !== "end" && P.s.ch === P.pid) confetti();
+  const ra = P.s && P.s.ra;
+  if (ra && (!prev || !prev.ra || prev.ra.id !== ra.id) && Date.now() - P.t0 > 1500) {
+    const mine = ra.w === P.pid, who = (P.s.pl.find(p => p.id === ra.w) || {}).n || "";
+    if (mine) { sfx(ra.ok ? "good" : "bad"); try { navigator.vibrate && navigator.vibrate(ra.ok ? 40 : [80, 60, 80]); } catch {} }
+    if (mine || P.s.ph !== "r2") toast(ra.late ? `${mine ? "Trop tard" : who + " n'a rien écrit à temps"}` : `${mine ? (ra.ok ? "Juste !" : "Faux !") : who + (ra.ok ? " a trouvé" : " s'est trompé")} « ${ra.t} »${ra.a && (mine || ra.ok) ? ` · ${ra.a}` : ""}`);
+  }
   renderPlayer();
 }
 function canBuzz() {
@@ -1179,7 +1325,7 @@ function renderPlayer() {
       if (R.sr === P.pid) { status = "Tu prends la main ?"; cls = "hot"; bubble = `Thème : ${esc(R.th)}. Vous prenez la main ?`; panel = `<div class="pdecide"><button data-pt="take" class="take">Je prends la main</button><button data-pt="leave">Je laisse la main</button></div>`; }
       else status = `${nm(R.sr)} décide s'il prend la main…`;
     } else if (R.st === "buzz" || b.w) {
-      if (b.w === P.pid) { status = "Donne ta réponse à voix haute !"; cls = "win"; bubble = `Je vous écoute, ${esc(P.name)} !`; }
+      if (b.w === P.pid) { status = s.ty ? `Écris ta réponse ! ${s.tl ?? ""} s` : "Donne ta réponse à voix haute !"; cls = "win"; bubble = s.ty ? "Je lis votre réponse…" : `Je vous écoute, ${esc(P.name)} !`; }
       else { status = `${nm(b.w)} a buzzé…`; cls = "hot"; }
     } else if (R.st === "run") {
       if (R.cur === P.pid) { status = `À toi pour ${R.v} point${R.v > 1 ? "s" : ""} !`; cls = "hot"; }
@@ -1189,8 +1335,8 @@ function renderPlayer() {
     extra = `<div class="mlad">${[4, 3, 2, 1].map((v, i) => `<i class="${R.own && R.own[i] ? "o" + side(R.own[i]) : ""} ${(R.st === "run" || R.st === "buzz") && R.k === i ? "cur" : ""}">${v}<small>${R.own && R.own[i] ? esc(nm(R.own[i]).slice(0, 8)) : ""}</small></i>`).join("")}${R.st === "run" ? `<b class="${R.left <= 3 ? "low" : ""}">${R.left}</b>` : ""}</div>`;
   } else if (ph === "r1" || ph === "r3") {
     const b = s.b;
-    if (b.w === P.pid) { status = "À toi ! Donne ta réponse à voix haute."; cls = "win"; bubble = `Je vous écoute, ${esc(P.name)} !`; }
-    else if (b.w) { status = `${handName} a la main…`; cls = "hot"; }
+    if (b.w === P.pid) { status = s.ty ? `À toi ! Écris ta réponse. ${s.tl ?? ""} s` : "À toi ! Donne ta réponse à voix haute."; cls = "win"; bubble = s.ty ? "Je lis votre réponse…" : `Je vous écoute, ${esc(P.name)} !`; }
+    else if (b.w) { status = s.ty ? `${handName} écrit sa réponse…` : `${handName} a la main…`; cls = "hot"; }
     else if (ph === "r1" && me.q) status = "Qualifié ! Profite du spectacle.";
     else if (b.l.includes(P.pid)) status = "Raté pour cette question. Attends la suivante.";
     else if (b.o) { status = "Buzzers ouverts !"; cls = "hot"; }
@@ -1203,8 +1349,10 @@ function renderPlayer() {
   const mine = s.b && s.b.w === P.pid;
   const lamp = !me ? "idle" : me.o ? "out" : mine ? "hand" : ph === "r1" && me.q ? "qual" : (s.b && s.b.l.includes(P.pid)) ? "locked" : canBuzz() ? "open" : "idle";
   const flash = P.flash && Date.now() - P.flash < 900 ? (P.flashMine ? "flash mine" : "flash") : "";
+  const showQ = s.ty && s.qt && (ph === "r1" || (ph === "r2" && s.r2 && s.r2.st === "run"));
+  const qpanel = showQ ? `<div class="pq"><span>${ph === "r2" ? esc(s.r2.th || "4 à la suite") : "Question"}</span><p>${esc(s.qt)}</p></div>` : "";
   app.innerHTML = head + `<section class="player ${flash}">
-    ${stageHTML(s, me, others, screen, bubble)}
+    ${stageHTML(s, me, others, screen, bubble)}${qpanel}
     <div class="desk lamp-${lamp}">
       <div class="desktop">
         ${handsSVG(P.av, "l")}
@@ -1218,12 +1366,47 @@ function renderPlayer() {
     </div>
   </section>`;
   $("#home").onclick = leavePlayer;
+  updateAnsBar(s, me);
   const bz = $("#buzzer"); if (bz) bz.addEventListener("pointerdown", e => { e.preventDefault(); doBuzz(); });
   $$("[data-pt]").forEach(b => b.onclick = () => { P.pickN++; NET.presence({ pick: { t: b.dataset.pt, n: P.pickN } }); sfx("click"); b.classList.add("sent"); b.disabled = true; });
 }
 const pipsHTML = R => `<div class="streak">${Array.from({ length: R.goal || 4 }, (_, i) => `<i class="${i < R.sk ? "on" : ""}">${i + 1}</i>`).join("")}</div>`;
 function streakHTML(R) { return `<div class="prun"><div class="chrono ${R.left <= 10 ? "low" : ""}">${R.left}</div>${pipsHTML(R)}<span class="muted">Meilleure série : ${R.bs}</span></div>`; }
-function leavePlayer(toJoin) { if (NET) NET.presence({ role: null, pid: null }); const c = P && P.code; P = null; if (toJoin === true) playerJoin(c); else home(); }
+/* Barre de saisie du mode « réponse écrite » : posée hors de #app pour ne pas être redessinée
+   (le champ garde le focus et le clavier du téléphone reste ouvert pendant toute une série). */
+function updateAnsBar(s, me) {
+  let bar = $("#ansbar");
+  let want = null;
+  if (s && s.ty && me && !me.o && s.qk) {
+    if ((s.ph === "r1" || s.ph === "r3") && s.b && s.b.w === P.pid) want = { key: "b:" + s.qk, pass: false, ph: "Ta réponse" };
+    else if (s.ph === "r2" && s.r2 && s.r2.who === P.pid && s.r2.st === "run") want = { key: "s:" + s.qk.split(":").slice(0, 2).join(":"), pass: true, ph: "Ta réponse, puis Entrée" };
+  }
+  if (!want) { if (bar) bar.remove(); document.body.classList.remove("typing"); return; }
+  const sent = P.sentK === s.qk;
+  if (!bar || bar.dataset.key !== want.key) {
+    if (bar) bar.remove();
+    bar = document.createElement("div"); bar.id = "ansbar"; bar.dataset.key = want.key;
+    bar.innerHTML = `<form id="pansf" autocomplete="off"><input class="input" id="pans" maxlength="80" enterkeyhint="send" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="${esc(want.ph)}" aria-label="Ta réponse">
+      <button class="btn btn-brass" id="psend">Valider</button>${want.pass ? `<button type="button" class="btn btn-ghost" id="ppass">Passer</button>` : ""}</form><p class="anshint" id="anshint"></p>`;
+    document.body.appendChild(bar); document.body.classList.add("typing");
+    const inp = $("#pans");
+    const send = (pass) => {
+      const S = P && P.s; if (!S || P.sentK === S.qk) return;
+      const t = inp.value.trim(); if (!t && !pass) { inp.focus(); return; }
+      P.ansN = (P.ansN || 0) + 1; P.sentK = S.qk;
+      NET.presence({ ans: { n: P.ansN, k: S.qk, t: pass ? "" : t.slice(0, 80), p: pass ? 1 : 0 } });
+      inp.value = ""; inp.focus(); sfx("click"); updateAnsBar(S, S.pl.find(p => p.id === P.pid));
+    };
+    $("#pansf").onsubmit = e => { e.preventDefault(); send(false); };
+    const pp = $("#ppass"); if (pp) pp.onclick = () => send(true);
+    setTimeout(() => { try { inp.focus({ preventScroll: true }); } catch {} }, 30);
+  }
+  const btn = $("#psend"); if (btn) btn.disabled = sent;
+  const pp = $("#ppass"); if (pp) pp.disabled = sent;
+  const hint = $("#anshint");
+  if (hint) hint.textContent = sent ? "Réponse envoyée, le jeu vérifie…" : s.ph === "r2" ? `${s.r2.left} s · série ${s.r2.sk}/${s.r2.goal} · une erreur remet la série à zéro` : `${s.tl ?? ""} s pour répondre · majuscules et accents facultatifs`;
+}
+function leavePlayer(toJoin) { const ab = $("#ansbar"); if (ab) ab.remove(); document.body.classList.remove("typing"); if (NET) NET.presence({ role: null, pid: null }); const c = P && P.code; P = null; if (toJoin === true) playerJoin(c); else home(); }
 
 /* ================= confettis ================= */
 function confetti() {
